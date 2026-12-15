@@ -1,0 +1,2 @@
+-keep class com.clipbridge.app.xposed.** { *; }
+-keep class com.clipbridge.app.ModuleStatus { *; }
