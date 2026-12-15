@@ -14,6 +14,14 @@ namespace ClipBridgeWin;
 
 public sealed class WifiTransport : IDisposable
 {
+    private static readonly string[] VirtualKeywords =
+    {
+        "clash", "flclash", "meta", "mihomo", "wintun", "sing-box", "v2ray",
+        "tun", "tap", "wireguard", "tailscale", "zerotier", "vpn",
+        "hyper-v", "vethernet", "vmware", "virtualbox", "vbox", "wsl",
+        "docker", "radmin", "hamachi", "bluetooth"
+    };
+
     private readonly AppConfig _cfg;
     private readonly Action<JsonNode, string> _onPayload;
     private readonly Action<string> _onLog;
@@ -55,9 +63,12 @@ public sealed class WifiTransport : IDisposable
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
 
+        var nets = GetLocalNetworks();
+        var ipSummary = nets.Count > 0 ? string.Join(", ", nets.Select(n => n.Ip)) : "无可用物理局域网 IP";
+        _onLog($"[Wi-Fi] 已启动监听 UDP:{_cfg.UdpPort} / TCP:{_cfg.TcpPort} | 物理局域网: {ipSummary}");
+
         _ = Task.Run(() => UdpDiscoveryLoopAsync(ct), ct);
         _ = Task.Run(() => TcpServerLoopAsync(ct), ct);
-        _onLog($"[Wi-Fi] 已启动监听 UDP:{_cfg.UdpPort} / TCP:{_cfg.TcpPort}");
     }
 
     public void Stop()
@@ -83,7 +94,7 @@ public sealed class WifiTransport : IDisposable
             try
             {
                 using var client = new TcpClient();
-                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2000));
                 await client.ConnectAsync(peer.Address, peer.TcpPort, cts.Token);
                 var stream = client.GetStream();
                 await stream.WriteAsync(frame, cts.Token);
@@ -91,9 +102,9 @@ public sealed class WifiTransport : IDisposable
                 lock (reachedIds) { reachedIds.Add(peer.DeviceId); }
                 _onLog($"[推送->Wi-Fi] -> {peer.Name} ({peer.Address})");
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore unreachable peer; Bluetooth fallback may handle it
+                _onLog($"[Wi-Fi 推送失败] {peer.Name} ({peer.Address}:{peer.TcpPort}): {ex.Message}");
             }
         });
 
@@ -101,10 +112,47 @@ public sealed class WifiTransport : IDisposable
         return reachedIds;
     }
 
+    private byte[] BuildHelloBytes(bool isReply)
+    {
+        var hello = new JsonObject
+        {
+            ["magic"] = "CLIPBRIDGE_HELLO",
+            ["v"] = 2,
+            ["device_id"] = _cfg.DeviceId,
+            ["name"] = _cfg.DeviceName,
+            ["tcp_port"] = _cfg.TcpPort,
+            ["reply"] = isReply,
+            ["sig"] = SyncProtocol.Sign(_cfg.SecretKey, $"HELLO|{_cfg.DeviceId}")
+        };
+        return Encoding.UTF8.GetBytes(hello.ToJsonString());
+    }
+
+    private static bool IsVirtualAdapter(NetworkInterface nic)
+    {
+        if (nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+            nic.NetworkInterfaceType == NetworkInterfaceType.Ppp)
+        {
+            return true;
+        }
+        var label = $"{nic.Name} {nic.Description}".ToLowerInvariant();
+        return VirtualKeywords.Any(k => label.Contains(k, StringComparison.Ordinal));
+    }
+
+    private static bool IsSkippedIpv4(byte[] ipBytes)
+    {
+        // Loopback 127.0.0.0/8, Link-Local 169.254.0.0/16, Fake-IP 198.18.0.0/15
+        if (ipBytes[0] == 127) return true;
+        if (ipBytes[0] == 169 && ipBytes[1] == 254) return true;
+        if (ipBytes[0] == 198 && (ipBytes[1] == 18 || ipBytes[1] == 19)) return true;
+        return false;
+    }
+
     private static List<(string Ip, string Broadcast)> GetLocalNetworks()
     {
-        var list = new List<(string, string)>();
+        var physical = new List<(string, string)>();
+        var fallback = new List<(string, string)>();
         var seen = new HashSet<string>();
+
         try
         {
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
@@ -112,12 +160,13 @@ public sealed class WifiTransport : IDisposable
                 if (nic.OperationalStatus != OperationalStatus.Up) continue;
                 if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
 
+                bool isVirtual = IsVirtualAdapter(nic);
                 var props = nic.GetIPProperties();
                 foreach (var ua in props.UnicastAddresses)
                 {
                     if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
                     var ipBytes = ua.Address.GetAddressBytes();
-                    if (ipBytes[0] == 127 || (ipBytes[0] == 169 && ipBytes[1] == 254)) continue;
+                    if (IsSkippedIpv4(ipBytes)) continue;
 
                     var ipStr = ua.Address.ToString();
                     if (!seen.Add(ipStr)) continue;
@@ -128,14 +177,19 @@ public sealed class WifiTransport : IDisposable
                     {
                         bcastBytes[i] = (byte)(ipBytes[i] | ~maskBytes[i]);
                     }
-                    list.Add((ipStr, new IPAddress(bcastBytes).ToString()));
+                    var entry = (ipStr, new IPAddress(bcastBytes).ToString());
+                    if (isVirtual)
+                        fallback.Add(entry);
+                    else
+                        physical.Add(entry);
                 }
             }
         }
         catch
         {
         }
-        return list;
+
+        return physical.Count > 0 ? physical : fallback;
     }
 
     private async Task UdpDiscoveryLoopAsync(CancellationToken ct)
@@ -151,32 +205,33 @@ public sealed class WifiTransport : IDisposable
 
             while (!ct.IsCancellationRequested)
             {
+                var bytes = BuildHelloBytes(isReply: false);
                 var nets = GetLocalNetworks();
                 foreach (var (ip, bcast) in nets)
                 {
-                    var hello = new JsonObject
+                    try
                     {
-                        ["magic"] = "CLIPBRIDGE_HELLO",
-                        ["v"] = 2,
-                        ["device_id"] = _cfg.DeviceId,
-                        ["name"] = _cfg.DeviceName,
-                        ["tcp_port"] = _cfg.TcpPort,
-                        ["sig"] = SyncProtocol.Sign(_cfg.SecretKey, $"{_cfg.DeviceId}|{ip}")
-                    };
-                    var bytes = Encoding.UTF8.GetBytes(hello.ToJsonString());
-                    foreach (var target in new HashSet<string> { bcast, "255.255.255.255" })
+                        // 绑定具体物理网卡源 IP 发送，绕过 FlClash 等 TUN 虚拟网卡默认路由
+                        using var sender = new UdpClient(new IPEndPoint(IPAddress.Parse(ip), 0))
+                        {
+                            EnableBroadcast = true
+                        };
+                        foreach (var target in new HashSet<string> { bcast, "255.255.255.255" })
+                        {
+                            try
+                            {
+                                await sender.SendAsync(bytes, bytes.Length, new IPEndPoint(IPAddress.Parse(target), _cfg.UdpPort));
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    }
+                    catch
                     {
-                        try
-                        {
-                            await _udpClient.SendAsync(bytes, bytes.Length, new IPEndPoint(IPAddress.Parse(target), _cfg.UdpPort));
-                        }
-                        catch
-                        {
-                        }
                     }
                 }
 
-                // Prune expired peers periodically
                 var before = _peers.Count;
                 GetActivePeers();
                 if (_peers.Count != before) _onPeersChanged();
@@ -210,9 +265,11 @@ public sealed class WifiTransport : IDisposable
                 if (string.IsNullOrEmpty(deviceId) || deviceId == _cfg.DeviceId) continue;
 
                 var sig = json["sig"]?.GetValue<string>() ?? "";
-                bool validV2 = SyncProtocol.ConstantTimeEquals(sig, SyncProtocol.Sign(_cfg.SecretKey, $"{deviceId}|{remoteIp}"));
-                bool validV1 = SyncProtocol.ConstantTimeEquals(sig, SyncProtocol.Sign(_cfg.SecretKey, remoteIp));
-                if (!validV2 && !validV1) continue;
+                bool valid =
+                    SyncProtocol.ConstantTimeEquals(sig, SyncProtocol.Sign(_cfg.SecretKey, $"HELLO|{deviceId}")) ||
+                    SyncProtocol.ConstantTimeEquals(sig, SyncProtocol.Sign(_cfg.SecretKey, $"{deviceId}|{remoteIp}")) ||
+                    SyncProtocol.ConstantTimeEquals(sig, SyncProtocol.Sign(_cfg.SecretKey, remoteIp));
+                if (!valid) continue;
 
                 var name = json["name"]?.GetValue<string>() ?? remoteIp;
                 var tcpPort = json["tcp_port"]?.GetValue<int>() ?? _cfg.TcpPort;
@@ -224,6 +281,19 @@ public sealed class WifiTransport : IDisposable
                 {
                     _onLog($"[Wi-Fi 发现] 设备上线: {name} ({remoteIp})");
                     _onPeersChanged();
+                }
+
+                // 立即向对端 IP 发送点对点单播回包，穿透手机 Wi-Fi 广播省电过滤
+                if (json["reply"]?.GetValue<bool>() != true)
+                {
+                    try
+                    {
+                        var replyBytes = BuildHelloBytes(isReply: true);
+                        await udp.SendAsync(replyBytes, replyBytes.Length, new IPEndPoint(result.RemoteEndPoint.Address, _cfg.UdpPort));
+                    }
+                    catch
+                    {
+                    }
                 }
             }
             catch (OperationCanceledException)
