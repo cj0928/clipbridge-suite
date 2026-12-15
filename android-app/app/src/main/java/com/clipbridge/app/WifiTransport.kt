@@ -1,5 +1,7 @@
 package com.clipbridge.app
 
+import android.content.Context
+import android.net.wifi.WifiManager
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -13,9 +15,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 局域网对等发现与多设备广播（支持 电脑 <-> 手机 以及 手机 <-> 手机 任意互传）。
+ * 局域网对等发现与多设备广播（支持 MulticastLock、点对点单播回包及跳过虚拟网卡）。
  */
 class WifiTransport(
+    private val context: Context,
     private val config: SyncConfig,
     private val onPayloadReceived: (JSONObject, String) -> Unit,
     private val onLog: (String) -> Unit,
@@ -25,6 +28,7 @@ class WifiTransport(
     private val peers = ConcurrentHashMap<String, PeerInfo>()
     private var serverSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     fun getActivePeers(): List<PeerInfo> {
         val cutoff = System.currentTimeMillis() - 30_000L
@@ -41,7 +45,14 @@ class WifiTransport(
 
     fun start() {
         if (!config.enableWifi || !running.compareAndSet(false, true)) return
-        Thread(::udpDiscoveryLoop, "ClipBridge-UDP").start()
+        runCatching {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            multicastLock = wm?.createMulticastLock("ClipBridgeWifiLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+        Thread(::udpReceiveLoop, "ClipBridge-UDP-Recv").start()
         Thread(::tcpServerLoop, "ClipBridge-TCP").start()
         onLog("[Wi-Fi] 已启动监听 UDP:${config.udpPort} / TCP:${config.tcpPort}")
     }
@@ -50,6 +61,10 @@ class WifiTransport(
         running.set(false)
         runCatching { serverSocket?.close() }
         runCatching { udpSocket?.close() }
+        runCatching {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        }
+        multicastLock = null
         peers.clear()
         onPeersChanged()
     }
@@ -61,15 +76,34 @@ class WifiTransport(
         for (peer in getActivePeers()) {
             try {
                 Socket().use { sock ->
-                    sock.connect(InetSocketAddress(peer.address, peer.tcpPort), 1300)
+                    sock.connect(InetSocketAddress(peer.address, peer.tcpPort), 2000)
                     SyncProtocol.writeFrame(sock.getOutputStream(), frame)
                 }
                 reachedIds.add(peer.deviceId)
                 onLog("[推送->Wi-Fi] -> ${peer.name} (${peer.address})")
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                onLog("[Wi-Fi 推送失败] ${peer.name} (${peer.address}:${peer.tcpPort}): ${e.message}")
             }
         }
         return reachedIds
+    }
+
+    private fun buildHelloBytes(isReply: Boolean): ByteArray {
+        return JSONObject().apply {
+            put("magic", "CLIPBRIDGE_HELLO")
+            put("v", 2)
+            put("device_id", config.deviceId)
+            put("name", config.deviceName)
+            put("tcp_port", config.tcpPort)
+            put("reply", isReply)
+            put("sig", SyncProtocol.sign(config.secretKey, "HELLO|${config.deviceId}"))
+        }.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    private fun isSkippedInterfaceName(name: String): Boolean {
+        val lower = name.lowercase()
+        val prefixes = listOf("rmnet", "ccmni", "dummy", "tun", "tap", "ppp", "wg", "tailscale", "clash", "v4-", "clat")
+        return prefixes.any { lower.startsWith(it) }
     }
 
     private fun getLocalNetworks(): List<Pair<String, String>> {
@@ -79,13 +113,14 @@ class WifiTransport(
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return out
             for (iface in ifaces) {
                 if (!iface.isUp || iface.isLoopback) continue
-                val name = iface.name.lowercase()
-                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("dummy") || name.startsWith("tun")) {
-                    continue
-                }
+                if (isSkippedInterfaceName(iface.name)) continue
                 for (ia in iface.interfaceAddresses) {
                     val addr = ia.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        val raw = addr.address
+                        val b0 = raw[0].toInt() and 0xFF
+                        val b1 = raw[1].toInt() and 0xFF
+                        if (b0 == 198 && (b1 == 18 || b1 == 19)) continue // 跳过代理 Fake-IP 网段
                         val ip = addr.hostAddress ?: continue
                         if (!seen.add(ip)) continue
                         val bcast = ia.broadcast?.hostAddress ?: (ip.substringBeforeLast(".") + ".255")
@@ -98,30 +133,12 @@ class WifiTransport(
         return out
     }
 
-    private fun udpDiscoveryLoop() {
-        try {
-            val sock = DatagramSocket(config.udpPort).apply {
-                reuseAddress = true
-                broadcast = true
-                soTimeout = 2500
-            }
-            udpSocket = sock
-            val recvBuf = ByteArray(1536)
-
-            while (running.get()) {
+    private fun udpBroadcastLoop(sock: DatagramSocket) {
+        while (running.get() && !sock.isClosed) {
+            try {
                 val nets = getLocalNetworks()
-                val localIps = nets.map { it.first }.toSet()
-
-                for ((localIp, bcastIp) in nets) {
-                    val hello = JSONObject().apply {
-                        put("magic", "CLIPBRIDGE_HELLO")
-                        put("v", 2)
-                        put("device_id", config.deviceId)
-                        put("name", config.deviceName)
-                        put("tcp_port", config.tcpPort)
-                        put("sig", SyncProtocol.sign(config.secretKey, "${config.deviceId}|$localIp"))
-                    }.toString().toByteArray(Charsets.UTF_8)
-
+                val hello = buildHelloBytes(isReply = false)
+                for ((_, bcastIp) in nets) {
                     setOf(bcastIp, "255.255.255.255").forEach { target ->
                         runCatching {
                             val pkt = DatagramPacket(hello, hello.size, InetAddress.getByName(target), config.udpPort)
@@ -129,12 +146,30 @@ class WifiTransport(
                         }
                     }
                 }
+                getActivePeers()
+                Thread.sleep(3000)
+            } catch (_: Exception) {
+            }
+        }
+    }
 
+    private fun udpReceiveLoop() {
+        try {
+            val sock = DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                soTimeout = 3000
+                bind(InetSocketAddress(config.udpPort))
+            }
+            udpSocket = sock
+            Thread({ udpBroadcastLoop(sock) }, "ClipBridge-UDP-Send").start()
+
+            val recvBuf = ByteArray(1536)
+            while (running.get()) {
                 try {
                     val packet = DatagramPacket(recvBuf, recvBuf.size)
                     sock.receive(packet)
                     val remoteIp = packet.address.hostAddress ?: continue
-                    if (remoteIp in localIps) continue
 
                     val json = JSONObject(String(packet.data, 0, packet.length, Charsets.UTF_8))
                     if (json.optString("magic") != "CLIPBRIDGE_HELLO") continue
@@ -143,9 +178,11 @@ class WifiTransport(
                     if (remoteId.isEmpty() || remoteId == config.deviceId) continue
 
                     val sig = json.optString("sig", "")
-                    val validV2 = SyncProtocol.constantTimeEquals(sig, SyncProtocol.sign(config.secretKey, "$remoteId|$remoteIp"))
-                    val validV1 = SyncProtocol.constantTimeEquals(sig, SyncProtocol.sign(config.secretKey, remoteIp))
-                    if (!validV2 && !validV1) continue
+                    val valid =
+                        SyncProtocol.constantTimeEquals(sig, SyncProtocol.sign(config.secretKey, "HELLO|$remoteId")) ||
+                        SyncProtocol.constantTimeEquals(sig, SyncProtocol.sign(config.secretKey, "$remoteId|$remoteIp")) ||
+                        SyncProtocol.constantTimeEquals(sig, SyncProtocol.sign(config.secretKey, remoteIp))
+                    if (!valid) continue
 
                     val remoteName = json.optString("name", remoteIp)
                     val tcpPort = json.optInt("tcp_port", config.tcpPort)
@@ -165,10 +202,15 @@ class WifiTransport(
                         onLog("[Wi-Fi 发现] 设备上线: $remoteName ($remoteIp)")
                         onPeersChanged()
                     }
+
+                    if (!json.optBoolean("reply", false)) {
+                        runCatching {
+                            val reply = buildHelloBytes(isReply = true)
+                            sock.send(DatagramPacket(reply, reply.size, packet.address, config.udpPort))
+                        }
+                    }
                 } catch (_: Exception) {
                 }
-
-                getActivePeers()
             }
         } catch (e: Exception) {
             if (running.get()) onLog("[Wi-Fi UDP 异常] ${e.message}")
@@ -177,7 +219,10 @@ class WifiTransport(
 
     private fun tcpServerLoop() {
         try {
-            val srv = ServerSocket(config.tcpPort).apply { reuseAddress = true }
+            val srv = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(config.tcpPort))
+            }
             serverSocket = srv
             while (running.get()) {
                 val client = srv.accept()

@@ -128,6 +128,7 @@ class ClipSyncService : Service() {
 
     private fun startTransports() {
         wifiTransport = WifiTransport(
+            context = this,
             config = config,
             onPayloadReceived = ::handleIncomingPayload,
             onLog = ::log,
