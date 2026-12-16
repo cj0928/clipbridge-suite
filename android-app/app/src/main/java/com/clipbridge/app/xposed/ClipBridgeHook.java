@@ -1,128 +1,90 @@
 package com.clipbridge.app.xposed;
 
-import android.content.Context;
-import android.os.Binder;
-
-import java.util.Set;
-
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
+/**
+ * 极简 LSPosed Hook：
+ * 1. 在系统框架 (android) 中仅对 com.clipbridge.app 放行 ClipboardService 后台剪贴板访问校验；
+ * 2. 在本应用进程中标记 ModuleStatus.isLSPosedActive() = true。
+ * 所有网络与蓝牙逻辑均运行在独立 App 进程中，绝不阻塞 system_server。
+ */
 public class ClipBridgeHook implements IXposedHookLoadPackage {
-
-    private static final String TARGET_PKG = "com.clipbridge.app";
-
-    private static final String[] VENDOR_CLASSES = {
-        "com.android.server.clipboard.ClipboardServiceStubImpl",
-        "com.android.server.clipboard.ClipboardServiceInjector",
-        "com.miui.server.clipboard.MiuiClipboardService"
-    };
-
-    private static final String[] GATE_METHODS = {
-        "clipboardAccessAllowed",
-        "isClipboardAccessAllowed",
-        "checkClipboardAccess",
-        "checkProviderWakePathForClipboard"
-    };
-
-    private volatile int cachedTargetUid = -1;
+    private static final String TARGET_PACKAGE = "com.clipbridge.app";
 
     @Override
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        if (!"android".equals(lpparam.packageName)) {
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
+        if (lpparam == null || lpparam.packageName == null) {
             return;
         }
 
-        ClassLoader cl = lpparam.classLoader;
-
-        // 1. 挂钩 AOSP 原生 ClipboardService（hookAllMethods 自动兼容 Android 12~17 所有参数重载）
-        try {
-            Class<?> aospService = XposedHelpers.findClass(
-                "com.android.server.clipboard.ClipboardService",
-                cl
-            );
-            hookGateMethods(aospService, cl);
-            XposedBridge.log("ClipBridge: 已挂钩 AOSP ClipboardService");
-        } catch (Throwable t) {
-            XposedBridge.log("ClipBridge: AOSP ClipboardService 挂钩失败 -> " + t.getMessage());
+        if (TARGET_PACKAGE.equals(lpparam.packageName)) {
+            hookSelfStatus(lpparam.classLoader);
+            return;
         }
 
-        // 2. 探测并挂钩小米 HyperOS / MIUI 厂商剪贴板桩层
-        for (String clsName : VENDOR_CLASSES) {
-            Class<?> vendorCls = XposedHelpers.findClassIfExists(clsName, cl);
-            if (vendorCls == null) {
-                continue;
-            }
-            try {
-                hookGateMethods(vendorCls, cl);
-                XposedBridge.log("ClipBridge: 已挂钩厂商剪贴板类 " + clsName);
-            } catch (Throwable t) {
-                XposedBridge.log("ClipBridge: 厂商类 " + clsName + " 挂钩异常 -> " + t.getMessage());
-            }
+        if ("android".equals(lpparam.packageName)) {
+            hookSystemClipboard(lpparam.classLoader);
         }
     }
 
-    private void hookGateMethods(Class<?> clazz, final ClassLoader cl) {
-        for (String methodName : GATE_METHODS) {
-            try {
-                Set<XC_MethodHook.Unhook> hooked = XposedBridge.hookAllMethods(
-                    clazz,
-                    methodName,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            if (isTargetCaller(param.args, cl)) {
-                                param.setResult(true);
-                            }
-                        }
+    private void hookSelfStatus(ClassLoader cl) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                "com.clipbridge.app.ModuleStatus",
+                cl,
+                "isLSPosedActive",
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.setResult(Boolean.TRUE);
                     }
-                );
-                if (hooked != null && !hooked.isEmpty()) {
-                    XposedBridge.log(
-                        "ClipBridge: -> 已放行 " + clazz.getSimpleName() + "#" + methodName
-                            + " (" + hooked.size() + " 个重载)"
-                    );
                 }
-            } catch (Throwable ignored) {
-            }
+            );
+        } catch (Throwable t) {
+            XposedBridge.log("ClipBridgeHook self-status error: " + t);
         }
     }
 
-    private boolean isTargetCaller(Object[] args, ClassLoader cl) {
-        if (args != null) {
-            for (Object arg : args) {
-                if (arg instanceof String && TARGET_PKG.equals(arg)) {
-                    return true;
-                }
-            }
-        }
-        int callingUid = Binder.getCallingUid();
-        if (callingUid <= 1000) {
-            return false;
-        }
-        int targetUid = resolveTargetUid(cl);
-        return targetUid > 0 && callingUid == targetUid;
-    }
+    private void hookSystemClipboard(ClassLoader cl) {
+        String[] candidateClasses = new String[] {
+            "com.android.server.clipboard.ClipboardService",
+            "com.android.server.clipboard.ClipboardService$ClipboardImpl"
+        };
+        String[] candidateMethods = new String[] {
+            "clipboardAccessAllowed",
+            "isClipboardAccessAllowed"
+        };
 
-    private int resolveTargetUid(ClassLoader cl) {
-        if (cachedTargetUid > 0) {
-            return cachedTargetUid;
-        }
-        try {
-            Class<?> atClass = XposedHelpers.findClass("android.app.ActivityThread", cl);
-            Context app = (Context) XposedHelpers.callStaticMethod(atClass, "currentApplication");
-            if (app != null) {
-                int uid = app.getPackageManager().getApplicationInfo(TARGET_PKG, 0).uid;
-                if (uid > 0) {
-                    cachedTargetUid = uid;
-                    return uid;
+        XC_MethodHook allowOurPackageHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args == null) return;
+                for (Object arg : param.args) {
+                    if (TARGET_PACKAGE.equals(arg)) {
+                        param.setResult(Boolean.TRUE);
+                        return;
+                    }
                 }
             }
-        } catch (Throwable ignored) {
+        };
+
+        for (String clsName : candidateClasses) {
+            try {
+                Class<?> cls = XposedHelpers.findClassIfExists(clsName, cl);
+                if (cls == null) continue;
+                for (String methodName : candidateMethods) {
+                    try {
+                        XposedBridge.hookAllMethods(cls, methodName, allowOurPackageHook);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable t) {
+                XposedBridge.log("ClipBridgeHook system clipboard hook error on " + clsName + ": " + t);
+            }
         }
-        return -1;
     }
 }
