@@ -51,16 +51,6 @@
 
 ---
 
-## 三、开发者自编译（GitHub Actions）
-
-如果你 Fork 本仓库并修改了源码，无需本地搭建环境即可通过内置的工作流自动构建：
-
-1. 进入自己仓库顶部的 **Actions** 选项卡，启用工作流。
-2. 每次向 `main` 分支推送代码会自动验证编译 Windows `.exe` 与 Android `.apk`。
-3. 需要生成公开下载的 Release 版本时，在 **Actions → Build ClipBridge → Run workflow** 中输入版本号（如 `v2.0.0`）运行，或在仓库推送 `v*` 标签，系统会自动打包并发布到 **Releases** 页面。
-
----
-
 ## 开源协议
 
 本项目基于仓库根目录中的 `LICENSE` 协议开源，欢迎提交 Issue 或 Pull Request。
